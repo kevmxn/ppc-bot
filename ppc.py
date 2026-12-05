@@ -90,12 +90,15 @@ ACTUALIZACIONES = ["message", "callback_query"]
 
 
 # ─── CONFIG — ACCESO (quién puede usar el bot) ────────────────────────────────
-def _ids_env(nombre: str) -> FrozenSet[int]:
-    """'123, 456;789' -> {123, 456, 789}. Lo que no sea un número se ignora."""
-    return frozenset(int(x) for x in re.findall(r"\d+", os.environ.get(nombre, "") or ""))
+def _ids_env(nombre: str, defecto: str = "") -> FrozenSet[int]:
+    """'123, 456;789' -> {123, 456, 789}. Lo que no sea un número se ignora.
+    Si la variable de entorno no está definida (o está vacía) se usa `defecto`."""
+    return frozenset(int(x) for x in re.findall(r"\d+", os.environ.get(nombre, "") or defecto))
 
 
-ADMIN_IDS: FrozenSet[int] = _ids_env("ADMIN_ID", "8177358292")                # administradores: siempre tienen acceso y aprueban al resto
+# Único administrador (ID numérico de Telegram). Si definís la variable de entorno ADMIN_ID, esa tiene prioridad.
+_DEFAULT_ADMIN_ID = "8177358292"
+ADMIN_IDS: FrozenSet[int] = _ids_env("ADMIN_ID", _DEFAULT_ADMIN_ID)   # administradores: siempre tienen acceso y aprueban al resto
 PREAPROBADOS: FrozenSet[int] = _ids_env("USUARIOS_APROBADOS")   # aprobados fijos (sobreviven a los reinicios de Render)
 DATA_DIR = os.environ.get("DATA_DIR", "").strip()               # carpeta de acceso.json (si hay disco persistente)
 ACCESS_FILE = os.path.join(DATA_DIR or ".", "acceso.json")
