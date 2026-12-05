@@ -4,7 +4,8 @@ CPZ RULETAS Bot — v1 [estrategia CPZ sin Paridad · ruletas 221 · 222 · 223 
 ────────────────────────────────────────────────────────────────────────────
 Misma estructura que el bot de Spaceman para Render: AsyncTeleBot (pyTelegramBotAPI) + Flask (/, /webhook, /health,
 /ping) + webhook en Render (RENDER_EXTERNAL_URL) o polling en local + auto-ping + alias para gunicorn.
-Solo hace falta el TOKEN del bot (BOT_TOKEN): no usa grupos ni canales, le responde a cada usuario en su chat privado.
+Hace falta el TOKEN del bot (BOT_TOKEN) y el ID del administrador (ADMIN_ID): no usa grupos ni canales, le responde a
+cada usuario aprobado en su chat privado.
 
 ESTRATEGIA (de cpz_ruletas.py, copiada sin cambios): cada señal = UNA entrada 2:1 (2 docenas o 2 columnas)
 + UNA entrada 1:1 (color o bajos/altos), con escalera de unidades por entrada (gana -> baja 1 · pierde -> sube 1).
@@ -16,10 +17,18 @@ FLUJO CON BOTONES (por chat):  Iniciar sesión → Ruleta → Capital inicial �
     Un intento cuenta como ganado si deja ganancia neta (lo cobrado en las 2 entradas supera lo apostado).
   · Meta cumplida, stop loss o capital insuficiente -> la sesión se detiene y el bot ofrece una nueva.
 
+ACCESO (bot privado, con aprobación del administrador):
+  · Quien no esté aprobado solo ve el botón «Solicitar acceso». El pedido le llega al admin con ✅ Aprobar / ❌ Rechazar.
+  · Admin (ADMIN_ID): /pendientes · /usuarios (con botón para revocar) · /aprobar ID · /revocar ID · /exportar
+  · Cualquiera: /id (muestra su ID numérico de Telegram; sirve para saber qué poner en ADMIN_ID).
+  · Se guarda en DATA_DIR/acceso.json. Render gratis NO conserva archivos entre reinicios: usá /exportar y pegá el
+    resultado en la variable USUARIOS_APROBADOS (se carga siempre al arrancar), o montá un disco y apuntá DATA_DIR a él.
+
 RENDER (Web Service)
   Build:  pip install -r requirements.txt
   Start:  python main.py          (o: gunicorn main:app --workers 1 --threads 4 --timeout 120)
-  Variables: BOT_TOKEN (obligatoria) · opcionales: PING_MINUTOS (10), MAX_NIVEL (8), INTENTOS (2), ESPERA_GIROS (1)
+  Variables: BOT_TOKEN y ADMIN_ID (obligatorias; ADMIN_ID admite varios IDs separados por coma)
+             opcionales: USUARIOS_APROBADOS, DATA_DIR, PING_MINUTOS (10), MAX_NIVEL (8), INTENTOS (2), ESPERA_GIROS (1)
   Usá un bot (token) propio para este servicio: el webhook de un token apunta a un solo servidor.
 """
 from __future__ import annotations
@@ -45,7 +54,7 @@ from flask import Flask, request
 from telebot import types
 from telebot.async_telebot import AsyncTeleBot
 
-BOT_VERSION = "v1"
+BOT_VERSION = "v2"
 
 # ─── LOGGING ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -65,7 +74,7 @@ def _env_int(nombre: str, defecto: int) -> int:
 
 # ─── CONFIG — TELEGRAM (solo token) ───────────────────────────────────────────
 # Configurar BOT_TOKEN como variable de entorno en Render. No pegues el token en el código si el repo es público.
-_DEFAULT_BOT_TOKEN = ""
+_DEFAULT_BOT_TOKEN = "9079439623:AAE85yEACQt2gQKDBZaT9AhEa0S7GbSwvcs"
 BOT_TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN") or _DEFAULT_BOT_TOKEN).strip()
 if not BOT_TOKEN:
     sys.exit("Falta el token del bot de Telegram (variable de entorno BOT_TOKEN).")
@@ -78,6 +87,18 @@ ESPERA_GIROS = max(0, _env_int("ESPERA_GIROS", 1))                       # giros
 PING_MINUTOS = max(1, _env_int("PING_MINUTOS", 10))                      # Render duerme a los 15 min sin tráfico
 RECV_TIMEOUT = 300                                                       # sin mensajes del WS en 5 min -> reconecta
 ACTUALIZACIONES = ["message", "callback_query"]
+
+
+# ─── CONFIG — ACCESO (quién puede usar el bot) ────────────────────────────────
+def _ids_env(nombre: str) -> FrozenSet[int]:
+    """'123, 456;789' -> {123, 456, 789}. Lo que no sea un número se ignora."""
+    return frozenset(int(x) for x in re.findall(r"\d+", os.environ.get(nombre, "") or ""))
+
+
+ADMIN_IDS: FrozenSet[int] = _ids_env("ADMIN_ID")                # administradores: siempre tienen acceso y aprueban al resto
+PREAPROBADOS: FrozenSet[int] = _ids_env("USUARIOS_APROBADOS")   # aprobados fijos (sobreviven a los reinicios de Render)
+DATA_DIR = os.environ.get("DATA_DIR", "").strip()               # carpeta de acceso.json (si hay disco persistente)
+ACCESS_FILE = os.path.join(DATA_DIR or ".", "acceso.json")
 
 # ----------------------------------------------------------------------------------------------------------
 # Constantes de conexión
@@ -1060,6 +1081,7 @@ _main_loop: Optional[asyncio.AbstractEventLoop] = None
 flask_app = Flask(__name__)
 feeds: Dict[int, "FeedMesa"] = {}
 cpz: Optional["BotCpz"] = None
+acceso: Optional["ControlAcceso"] = None
 INICIO = time.time()
 
 
@@ -1657,19 +1679,422 @@ class BotCpz:
 
 
 
+# ─── ACCESO: SOLICITUD Y APROBACIÓN DE USUARIOS ────────────────────────────────
+# El bot es privado: quien no esté aprobado solo puede pedir acceso. El pedido le llega al administrador (ADMIN_ID)
+# con botones ✅ Aprobar / ❌ Rechazar. Cada usuario aprobado usa el bot en su chat privado con su propia sesión
+# (BotCpz ya guarda un motor, un capital y una escalera por chat). Todo lo que llega de Telegram pasa antes por
+# ControlAcceso, que decide si se lo pasa a BotCpz o lo atiende acá (solicitudes, comandos del admin, /id).
+MAX_LISTA = 20                                    # usuarios por mensaje en /usuarios
+CMDS_ADMIN = ("/pendientes", "/usuarios", "/aprobar", "/revocar", "/exportar")
+
+TXT_RESTRINGIDO = ("🔒 <b>Acceso restringido</b>\n"
+                   "Este bot es privado: el administrador tiene que aprobar tu acceso para que puedas usarlo.\n\n"
+                   "Tocá el botón para enviarle tu solicitud 👇")
+TXT_ENVIADA = ("📨 <b>Solicitud enviada</b>\n"
+               "El administrador la va a revisar. Apenas responda, te aviso por acá.")
+TXT_PENDIENTE = ("⏳ <b>Tu solicitud está pendiente</b>\n"
+                 "El administrador todavía no la revisó. Apenas responda, te aviso por acá.")
+TXT_SIN_ACCESO = ("🚫 <b>No tenés acceso a este bot.</b>\n"
+                  "Si creés que es un error, hablá directamente con el administrador.")
+NOTA_DISCO = ("\n\n💾 <i>Sin disco persistente esta lista se borra si Render reinicia el servicio: "
+              "/exportar te da la variable USUARIOS_APROBADOS para que no se pierda.</i>")
+
+
+@dataclass
+class Usuario:
+    id: int
+    nombre: str = ""
+    usuario: str = ""                 # @username (sin la @)
+    estado: str = "pendiente"         # pendiente · aprobado · rechazado (también es el estado de un acceso revocado)
+    ts: float = 0.0                   # cuándo pidió acceso
+
+
+def _nombre(u) -> str:
+    """Nombre y apellido de un usuario de Telegram, recortado."""
+    return " ".join(p for p in (u.first_name, u.last_name) if p)[:60]
+
+
+def _quien(r: Usuario, enlace: bool = False) -> str:
+    """'Nombre · @usuario · ID' listo para HTML. Con enlace=True el nombre abre el perfil, pero solo si ya lo conocemos
+    (el link tg://user?id= de alguien que nunca habló con el bot lo puede rechazar Telegram)."""
+    nombre = html.escape(r.nombre, quote=False) or "(sin nombre)"
+    if enlace and r.nombre:
+        nombre = f'<a href="tg://user?id={r.id}">{nombre}</a>'
+    arroba = f" · @{html.escape(r.usuario, quote=False)}" if r.usuario else ""
+    return f"{nombre}{arroba} · <code>{r.id}</code>"
+
+
+class RegistroAcceso:
+    """Quién pidió acceso y en qué estado está, guardado en un JSON (ACCESS_FILE).
+    Ojo: en Render sin disco persistente el archivo se borra en cada reinicio; por eso los IDs de la variable
+    USUARIOS_APROBADOS se cargan como aprobados al arrancar (y /exportar arma esa variable)."""
+
+    def __init__(self, ruta: str, preaprobados: FrozenSet[int] = frozenset()):
+        self.ruta = ruta
+        self.usuarios: Dict[int, Usuario] = {}
+        self._cargar()
+        nuevos = [i for i in sorted(preaprobados) if i not in self.usuarios]
+        for i in nuevos:
+            self.usuarios[i] = Usuario(i, estado="aprobado", ts=time.time())
+        if nuevos:
+            self._guardar()
+
+    def _cargar(self) -> None:
+        try:
+            with open(self.ruta, encoding="utf-8") as f:
+                datos = json.load(f)
+            for d in datos["usuarios"]:
+                r = Usuario(int(d["id"]), str(d.get("nombre", "")), str(d.get("usuario", "")),
+                            str(d.get("estado", "pendiente")), float(d.get("ts", 0)))
+                self.usuarios[r.id] = r
+        except FileNotFoundError:
+            return
+        except Exception:
+            log.exception("acceso: no pude leer %s; lo dejo como .bak y arranco sin registros", self.ruta)
+            self.usuarios.clear()
+            try:
+                os.replace(self.ruta, self.ruta + ".bak")
+            except OSError:
+                pass
+
+    def _guardar(self) -> None:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.ruta)), exist_ok=True)
+            tmp = self.ruta + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"usuarios": [asdict(r) for r in self.usuarios.values()]}, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, self.ruta)                    # escritura atómica: nunca queda un archivo a medias
+        except OSError:
+            log.exception("acceso: no pude guardar %s (los cambios siguen en memoria hasta el próximo reinicio)",
+                          self.ruta)
+
+    def get(self, uid: int) -> Optional[Usuario]:
+        return self.usuarios.get(uid)
+
+    def estado(self, uid: int) -> str:
+        r = self.usuarios.get(uid)
+        return r.estado if r else ""
+
+    def pedir(self, u) -> Usuario:
+        """Registra la solicitud de un usuario de Telegram (queda pendiente)."""
+        r = self.usuarios[u.id] = Usuario(u.id, _nombre(u), u.username or "", "pendiente", time.time())
+        self._guardar()
+        return r
+
+    def resolver(self, uid: int, estado: str) -> Usuario:
+        """Cambia el estado (y crea el registro si no existía: p. ej. /aprobar de alguien que no lo pidió)."""
+        r = self.usuarios.get(uid)
+        if r is None:
+            r = self.usuarios[uid] = Usuario(uid, ts=time.time())
+        r.estado = estado
+        self._guardar()
+        return r
+
+    def refrescar(self, u) -> None:
+        """Actualiza nombre y @usuario si cambiaron (también completa los aprobados por la variable de entorno)."""
+        r = self.usuarios.get(u.id)
+        if r is None:
+            return
+        nombre, usuario = _nombre(u), u.username or ""
+        if (nombre, usuario) != (r.nombre, r.usuario):
+            r.nombre, r.usuario = nombre, usuario
+            self._guardar()
+
+    def por_estado(self, estado: str) -> List[Usuario]:
+        return sorted((r for r in self.usuarios.values() if r.estado == estado), key=lambda r: r.ts)
+
+
+class ControlAcceso:
+    """Se pone delante de BotCpz: solo deja pasar a los aprobados, recibe las solicitudes y atiende al administrador."""
+
+    def __init__(self, registro: RegistroAcceso):
+        self.registro = registro
+        self._avisado: Dict[int, float] = {}          # último aviso «sin acceso» por usuario (antirráfaga)
+
+    def tiene_acceso(self, uid: int) -> bool:
+        return uid in ADMIN_IDS or self.registro.estado(uid) == "aprobado"
+
+    # ---------------- utilidades ----------------
+    @staticmethod
+    async def _decir(uid: int, texto: str, kb=None) -> bool:
+        """Le escribe a un usuario; si no se puede (p. ej. bloqueó el bot) lo deja en el log y sigue."""
+        try:
+            await send_msg(uid, texto, kb)
+            return True
+        except Exception as e:
+            log.warning("acceso: no pude escribirle a %s (%s)", uid, e)
+            return False
+
+    @staticmethod
+    async def _responder(call_id: str, texto: Optional[str] = None, alerta: bool = False) -> None:
+        try:
+            await bot.answer_callback_query(call_id, text=texto, show_alert=alerta)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _nota_disco() -> str:
+        return "" if DATA_DIR else NOTA_DISCO
+
+    @staticmethod
+    def _aviso_preaprobado(uid: int) -> str:
+        if uid not in PREAPROBADOS:
+            return ""
+        return ("\n\n⚠️ Está en la variable <b>USUARIOS_APROBADOS</b>: sacalo de ahí, si no vuelve a tener acceso "
+                "cuando se reinicie el servicio.")
+
+    @staticmethod
+    def _kb_decidir(uid: int):
+        return teclado([[("✅ Aprobar", f"acc_ok:{uid}"), ("❌ Rechazar", f"acc_no:{uid}")]])
+
+    def _muy_seguido(self, uid: int) -> bool:
+        """Antirráfaga: a quien no tiene acceso se le contesta como mucho una vez cada 2 segundos."""
+        ahora = time.time()
+        if ahora - self._avisado.get(uid, 0.0) < 2.0:
+            return True
+        if len(self._avisado) > 5000:
+            self._avisado.clear()
+        self._avisado[uid] = ahora
+        return False
+
+    # ---------------- mensajes de texto ----------------
+    async def mensaje(self, m) -> bool:
+        """True si el mensaje ya quedó atendido acá (grupo, /id, comando del admin o usuario sin acceso)."""
+        u = m.from_user
+        if u is None or u.is_bot or m.chat.type != "private":
+            return True                                   # el bot solo atiende chats privados
+        texto = (m.text or "").strip()
+        partes = texto.split()
+        cmd = partes[0].split("@")[0].lower() if partes and texto.startswith("/") else ""
+        if cmd == "/id":
+            await self._decir(u.id, f"🆔 Tu ID de Telegram es <code>{u.id}</code>")
+            return True
+        if u.id in ADMIN_IDS and cmd in CMDS_ADMIN:
+            await self._comando_admin(u.id, cmd, partes[1:])
+            return True
+        if self.tiene_acceso(u.id):
+            self.registro.refrescar(u)
+            return False                                  # sigue su camino normal hacia BotCpz
+        await self._sin_acceso(u)
+        return True
+
+    async def _sin_acceso(self, u) -> None:
+        if self._muy_seguido(u.id):
+            return
+        if not ADMIN_IDS:                                 # sin administrador nadie puede ser aprobado
+            await self._decir(u.id, "⚙️ <b>Bot en configuración</b>\nTodavía no tiene un administrador asignado.\n\n"
+                                    f"Si sos el dueño: tu ID es <code>{u.id}</code>. Cargalo en la variable "
+                                    "<b>ADMIN_ID</b> del servicio y reiniciá.")
+            return
+        reg = self.registro.get(u.id)
+        if reg is None:
+            await self._decir(u.id, TXT_RESTRINGIDO, teclado([[("🔑 SOLICITAR ACCESO", "acc_pedir")]]))
+        elif reg.estado == "pendiente":
+            await self._decir(u.id, TXT_PENDIENTE)
+        else:
+            await self._decir(u.id, TXT_SIN_ACCESO)
+
+    # ---------------- botones ----------------
+    async def callback(self, call) -> bool:
+        """True si el botón ya quedó atendido acá (solicitud, botones del admin o usuario sin acceso)."""
+        u, msg = call.from_user, call.message
+        if u is None or u.is_bot or msg is None or msg.chat.type != "private":
+            await self._responder(call.id)
+            return True
+        accion, _, valor = (call.data or "").partition(":")
+        if accion.startswith("acc_"):
+            await self._accion(call, u, msg, accion, valor)
+            return True
+        if self.tiene_acceso(u.id):
+            self.registro.refrescar(u)
+            return False                                  # sigue su camino normal hacia BotCpz
+        await self._responder(call.id, "🔒 No tenés acceso. Mandá /start para ver el estado de tu solicitud.",
+                              alerta=True)
+        return True
+
+    async def _accion(self, call, u, msg, accion: str, valor: str) -> None:
+        if accion == "acc_pedir":
+            await self._pedir(call, u, msg)
+            return
+        if u.id not in ADMIN_IDS:                         # todo lo demás es solo del administrador
+            await self._responder(call.id, "Solo el administrador puede hacer eso.", alerta=True)
+            return
+        cid, mid = msg.chat.id, msg.message_id
+        uid = int(valor) if valor.isascii() and valor.isdigit() else 0
+        if not uid and accion != "acc_lista":
+            await self._responder(call.id)
+            return
+        if accion in ("acc_ok", "acc_no"):
+            reg = self.registro.get(uid)
+            if reg is not None and reg.estado != "pendiente":        # botón viejo o ya resuelto por otro admin
+                await self._responder(call.id, "Esa solicitud ya fue resuelta.", alerta=True)
+                await edit_msg(cid, mid, f"ℹ️ <b>Solicitud ya resuelta</b> ({reg.estado})\n{_quien(reg, True)}")
+                return
+            if accion == "acc_ok":
+                reg, _ = await self._aprobar(uid)
+                await self._responder(call.id, "Aprobado ✅")
+                await edit_msg(cid, mid, f"✅ <b>Aprobado</b>\n{_quien(reg, True)}{self._nota_disco()}")
+            else:
+                reg = self.registro.resolver(uid, "rechazado")
+                await self._responder(call.id, "Rechazado")
+                await self._decir(uid, TXT_SIN_ACCESO)
+                await edit_msg(cid, mid, f"❌ <b>Rechazado</b>\n{_quien(reg, True)}")
+        elif accion == "acc_lista":
+            await self._responder(call.id)
+            await edit_msg(cid, mid, *self._vista_usuarios())
+        elif accion == "acc_rev":                         # pide confirmación antes de revocar
+            reg = self.registro.get(uid)
+            if reg is None or reg.estado != "aprobado":
+                await self._responder(call.id, "Ese usuario ya no tiene acceso.", alerta=True)
+                await edit_msg(cid, mid, *self._vista_usuarios())
+            else:
+                await self._responder(call.id)
+                await edit_msg(cid, mid, f"¿Revocar el acceso de {_quien(reg)}?\nSi tiene una sesión activa, se detiene.",
+                               teclado([[("✅ Sí, revocar", f"acc_rev_si:{uid}"), ("↩️ Volver", "acc_lista")]]))
+        elif accion == "acc_rev_si":
+            res = await self._revocar(uid)
+            await self._responder(call.id, "Acceso revocado 🚫" if res else "Ese usuario ya no tiene acceso.")
+            await edit_msg(cid, mid, *self._vista_usuarios())
+            if res and uid in PREAPROBADOS:
+                await self._decir(cid, self._aviso_preaprobado(uid).strip())
+
+    async def _pedir(self, call, u, msg) -> None:
+        """Un usuario toca «Solicitar acceso»."""
+        if not ADMIN_IDS:
+            await self._responder(call.id, "El bot todavía no tiene administrador.", alerta=True)
+            return
+        if self.tiene_acceso(u.id):
+            await self._responder(call.id, "Ya tenés acceso ✅ Mandá /start", alerta=True)
+            return
+        reg = self.registro.get(u.id)
+        if reg is not None and reg.estado != "pendiente":
+            await self._responder(call.id, "No tenés acceso a este bot.", alerta=True)
+            return
+        if reg is None:                                   # una sola solicitud por usuario: tocar de nuevo no repite el aviso
+            reg = self.registro.pedir(u)
+            log.info("acceso: solicitud de %s (%s)", reg.id, reg.nombre or "sin nombre")
+            await self._avisar_admins(reg)
+        await self._responder(call.id, "Solicitud enviada ✅")
+        await edit_msg(msg.chat.id, msg.message_id, TXT_ENVIADA)
+
+    async def _avisar_admins(self, reg: Usuario) -> None:
+        texto = "🔔 <b>Nueva solicitud de acceso</b>\n" + _quien(reg, True)
+        llegaron = 0
+        for aid in sorted(ADMIN_IDS):
+            llegaron += await self._decir(aid, texto, self._kb_decidir(reg.id))
+        if not llegaron:
+            log.warning("acceso: la solicitud de %s no le llegó a ningún admin (¿abrieron el bot con /start?). "
+                        "Queda en /pendientes.", reg.id)
+
+    # ---------------- aprobar / revocar ----------------
+    async def _aprobar(self, uid: int) -> Tuple[Usuario, bool]:
+        """Da el acceso y le avisa al usuario. Devuelve (registro, si le llegó el aviso)."""
+        reg = self.registro.resolver(uid, "aprobado")
+        log.info("acceso: %s aprobado", uid)
+        llego = await self._decir(uid, "✅ <b>¡Tu acceso fue aprobado!</b>\nYa podés usar el bot.")
+        if llego and cpz is not None:
+            await self._decir(uid, *cpz.v_inicio(cpz._chat(uid)))
+        return reg, llego
+
+    async def _revocar(self, uid: int) -> Optional[Tuple[Usuario, bool]]:
+        """Quita el acceso, frena su sesión (si tiene) y se lo avisa. None si no estaba aprobado."""
+        reg = self.registro.get(uid)
+        if reg is None or reg.estado != "aprobado":
+            return None
+        self.registro.resolver(uid, "rechazado")
+        chat = cpz.chats.get(uid) if cpz is not None else None
+        con_sesion = False
+        if cpz is not None and chat is not None and chat.sesion is not None:
+            cpz.terminar(chat, "bloqueo")                 # corta la sesión sin los mensajes de cierre habituales
+            con_sesion = True
+        log.info("acceso: %s revocado%s", uid, " (se detuvo su sesión)" if con_sesion else "")
+        await self._decir(uid, "🚫 <b>Tu acceso fue revocado.</b>\n"
+                               + ("⏹ Tu sesión en curso se detuvo.\n" if con_sesion else "")
+                               + "Si creés que es un error, hablá directamente con el administrador.")
+        return reg, con_sesion
+
+    # ---------------- comandos del administrador ----------------
+    async def _comando_admin(self, aid: int, cmd: str, args: List[str]) -> None:
+        if cmd == "/pendientes":
+            await self._pendientes(aid)
+        elif cmd == "/usuarios":
+            await self._decir(aid, *self._vista_usuarios())
+        elif cmd == "/exportar":
+            ids = [r.id for r in self.registro.por_estado("aprobado")]
+            if ids:
+                await self._decir(aid, "💾 Pegá esta línea en las variables del servicio en Render para que los "
+                                       "aprobados sobrevivan a un reinicio:\n\n"
+                                       f"<code>USUARIOS_APROBADOS={','.join(map(str, ids))}</code>")
+            else:
+                await self._decir(aid, "Todavía no hay usuarios aprobados.")
+        else:                                             # /aprobar ID · /revocar ID
+            uid = int(args[0]) if len(args) == 1 and args[0].isascii() and args[0].isdigit() else 0
+            if not uid:
+                await self._decir(aid, f"Uso: <code>{cmd} ID</code>\nEl ID aparece en la solicitud y en /usuarios.")
+            elif cmd == "/aprobar":
+                await self._decir(aid, await self._aprobar_cmd(uid))
+            else:
+                await self._decir(aid, await self._revocar_cmd(uid))
+
+    async def _aprobar_cmd(self, uid: int) -> str:
+        reg = self.registro.get(uid)
+        if uid in ADMIN_IDS or (reg is not None and reg.estado == "aprobado"):
+            return "ℹ️ Ese usuario ya tiene acceso."
+        reg, llego = await self._aprobar(uid)
+        txt = f"✅ <b>Aprobado</b>\n{_quien(reg, True)}"
+        if not llego:
+            txt += "\n⚠️ No pude avisarle (todavía no abrió el bot). Va a tener acceso apenas mande /start."
+        return txt + self._nota_disco()
+
+    async def _revocar_cmd(self, uid: int) -> str:
+        res = await self._revocar(uid)
+        if res is None:
+            return "ℹ️ No hay un usuario aprobado con ese ID."
+        reg, con_sesion = res
+        return (f"🚫 <b>Acceso revocado</b>\n{_quien(reg)}"
+                + ("\n⏹ Se detuvo su sesión en curso." if con_sesion else "")
+                + self._aviso_preaprobado(uid))
+
+    async def _pendientes(self, aid: int) -> None:
+        pend = self.registro.por_estado("pendiente")
+        if not pend:
+            await self._decir(aid, "✅ No hay solicitudes pendientes.")
+            return
+        for r in pend[:10]:
+            await self._decir(aid, "🔔 <b>Solicitud pendiente</b>\n" + _quien(r, True), self._kb_decidir(r.id))
+        if len(pend) > 10:
+            await self._decir(aid, f"… y {len(pend) - 10} más. Resolvé estas y mandá /pendientes otra vez.")
+
+    def _vista_usuarios(self) -> Tuple[str, Any]:
+        """Lista de aprobados con un botón 🚫 numerado por usuario (texto, teclado)."""
+        aprobados = self.registro.por_estado("aprobado")
+        if not aprobados:
+            return "👥 Todavía no hay usuarios aprobados.", None
+        activos = {i for i, c in cpz.chats.items() if c.sesion} if cpz is not None else set()
+        visibles = aprobados[:MAX_LISTA]
+        lineas = [f"👥 <b>Usuarios con acceso</b> ({len(aprobados)})",
+                  "🎰 = sesión activa · tocá 🚫 y el número para revocar\n"]
+        lineas += [f"{n}. {_quien(r)}{' 🎰' if r.id in activos else ''}" for n, r in enumerate(visibles, 1)]
+        if len(aprobados) > MAX_LISTA:
+            lineas.append(f"\n… y {len(aprobados) - MAX_LISTA} más (usá /revocar ID).")
+        botones = [(f"🚫 {n}", f"acc_rev:{r.id}") for n, r in enumerate(visibles, 1)]
+        return "\n".join(lineas), teclado([botones[i:i + 4] for i in range(0, len(botones), 4)])
+
+
 # ─── MENSAJES Y BOTONES DE TELEGRAM ────────────────────────────────────────────
 # Un solo manejador de texto (comandos /start /estado /detener /cancelar y los valores que escribe el usuario)
-# y uno de botones. Toda la lógica está en BotCpz.
+# y uno de botones. La lógica de la sesión está en BotCpz; ControlAcceso va antes y deja pasar solo a los aprobados.
 @bot.message_handler(func=lambda m: True, content_types=['text'])
 async def on_text(message):
-    if cpz is not None:
+    if cpz is not None and acceso is not None and not await acceso.mensaje(message):
         await cpz.mensaje(message)
 
 
 @bot.callback_query_handler(func=lambda c: True)
 async def on_callback(call):
-    if cpz is not None:
-        await cpz.callback(call)
+    if cpz is not None and acceso is not None:
+        if not await acceso.callback(call):
+            await cpz.callback(call)
         return
     try:
         await bot.answer_callback_query(call.id, text="El bot está arrancando, probá en unos segundos")
@@ -1756,6 +2181,18 @@ async def registrar_comandos():
         await bot.set_chat_menu_button(menu_button=types.MenuButtonCommands())
     except Exception as e:
         logger.warning(f"No se pudo fijar el botón de menú: {e}")
+    de_admin = [                                              # el menú extra lo ve solo cada administrador
+        types.BotCommand('pendientes', '🔔 Solicitudes de acceso pendientes'),
+        types.BotCommand('usuarios', '👥 Usuarios con acceso (y revocar)'),
+        types.BotCommand('aprobar', '✅ Aprobar por ID'),
+        types.BotCommand('revocar', '🚫 Revocar por ID'),
+        types.BotCommand('exportar', '💾 Lista para USUARIOS_APROBADOS'),
+    ]
+    for admin in sorted(ADMIN_IDS):
+        try:
+            await bot.set_my_commands(comandos + de_admin, scope=types.BotCommandScopeChat(admin))
+        except Exception as e:                                # p. ej. el admin todavía no abrió el bot con /start
+            logger.warning(f"No se pudo registrar el menú de admin para {admin}: {e}")
     logger.info("✅ Menú de comandos actualizado: " + ", ".join('/' + c.command for c in comandos))
 
 
@@ -1791,7 +2228,7 @@ async def configurar_webhook(render_url: str) -> None:
 
 # ─── MAIN ──────────────────────────────────────────────────────────────────────
 async def main_async():
-    global _main_loop, cpz
+    global _main_loop, cpz, acceso
     _main_loop = asyncio.get_running_loop()
     logger.info(f"🤖 Iniciando CPZ RULETAS Bot {BOT_VERSION} — mesas {', '.join(map(str, MESAS))}, "
                 f"escalera hasta {MAX_NIVEL} u., {INTENTOS} intentos por señal")
@@ -1800,6 +2237,12 @@ async def main_async():
     http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=20, connect=30))
     feeds.update({c: FeedMesa(c, http) for c in MESAS})       # un WebSocket por mesa, siempre conectado
     cpz = BotCpz(feeds)
+    acceso = ControlAcceso(RegistroAcceso(ACCESS_FILE, PREAPROBADOS))
+    logger.info(f"🔐 Acceso: {len(ADMIN_IDS)} admin(s) · {len(acceso.registro.por_estado('aprobado'))} aprobados · "
+                f"{len(acceso.registro.por_estado('pendiente'))} pendientes · archivo {ACCESS_FILE}")
+    if not ADMIN_IDS:
+        logger.warning("⚠️ Falta ADMIN_ID (tu ID numérico de Telegram, no el @usuario): sin administrador nadie puede ser "
+                       "aprobado. Mandale /id al bot para ver tu ID, cargalo en ADMIN_ID y reiniciá el servicio.")
     await registrar_comandos()
     tareas = [asyncio.create_task(f.alimentador.correr(), name=f"mesa-{c}") for c, f in feeds.items()]
     tareas.append(asyncio.create_task(heartbeat_loop(), name="heartbeat"))
