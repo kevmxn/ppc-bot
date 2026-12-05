@@ -95,7 +95,7 @@ def _ids_env(nombre: str) -> FrozenSet[int]:
     return frozenset(int(x) for x in re.findall(r"\d+", os.environ.get(nombre, "") or ""))
 
 
-ADMIN_IDS: FrozenSet[int] = _ids_env("ADMIN_ID")                # administradores: siempre tienen acceso y aprueban al resto
+ADMIN_IDS: FrozenSet[int] = _ids_env("ADMIN_ID", "8177358292")                # administradores: siempre tienen acceso y aprueban al resto
 PREAPROBADOS: FrozenSet[int] = _ids_env("USUARIOS_APROBADOS")   # aprobados fijos (sobreviven a los reinicios de Render)
 DATA_DIR = os.environ.get("DATA_DIR", "").strip()               # carpeta de acceso.json (si hay disco persistente)
 ACCESS_FILE = os.path.join(DATA_DIR or ".", "acceso.json")
